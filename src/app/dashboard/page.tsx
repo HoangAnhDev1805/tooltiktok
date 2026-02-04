@@ -115,7 +115,7 @@ export default function DashboardPage() {
   const [idsFilter, setIdsFilter] = useState('all');
   const [idsSearch, setIdsSearch] = useState('');
   const [idsSortBy, setIdsSortBy] = useState('createdAt');
-  const [idsSortOrder, setIdsSortOrder] = useState('desc');
+  const [idsSortOrder, setIdsSortOrder] = useState('asc');
   const [idsDeviceFilter, setIdsDeviceFilter] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [idsLoading, setIdsLoading] = useState(false);
@@ -977,8 +977,8 @@ export default function DashboardPage() {
                       }}
                       className="px-3 py-2 border rounded-lg text-sm bg-white text-gray-700"
                     >
+                      <option value="createdAt-asc">Cũ nhất trước (FIFO)</option>
                       <option value="createdAt-desc">Mới nhất trước</option>
-                      <option value="createdAt-asc">Cũ nhất trước</option>
                       <option value="fetchCount-desc">Fetch nhiều nhất</option>
                       <option value="fetchCount-asc">Fetch ít nhất</option>
                       <option value="updatedAt-desc">Cập nhật gần đây</option>
