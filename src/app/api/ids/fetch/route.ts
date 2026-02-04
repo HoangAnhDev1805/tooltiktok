@@ -85,7 +85,7 @@ export async function POST(request: NextRequest) {
 
     // ============================================================
     // BƯỚC 1: Kiểm tra device có ID nào đang "assigned" hoặc "failed" không
-    // Nếu có → trả lại ID đó (ATOMIC - dùng findOneAndUpdate)
+    // Nếu có → trả lại ID đó (ưu tiên retry trước)
     // ============================================================
     const pendingIdForDevice = await idsCollection.findOneAndUpdate(
       {
@@ -112,8 +112,7 @@ export async function POST(request: NextRequest) {
       },
       {
         arrayFilters: [{ 'elem.deviceId': deviceId, 'elem.status': { $in: ['assigned', 'failed'] } }],
-        returnDocument: 'after',
-        sort: { createdAt: 1 }
+        returnDocument: 'after'
       }
     );
 
@@ -124,55 +123,66 @@ export async function POST(request: NextRequest) {
     }
 
     // ============================================================
-    // BƯỚC 2: Nếu không có ID retry → tìm ID MỚI (ATOMIC)
-    // Dùng findOneAndUpdate để đảm bảo chỉ 1 device lấy được ID
+    // BƯỚC 2: Nếu không có ID retry → tìm ID MỚI RANDOM (ATOMIC)
+    // Dùng aggregation $sample để lấy random, sau đó findOneAndUpdate
     // ============================================================
     if (!resultId) {
-      // Tìm ID pending mà:
-      // 1. Device này chưa fetch (không có trong fetchedBy)
-      // 2. Còn quota (fetchCount < maxFetchCount)
-      const newId = await idsCollection.findOneAndUpdate(
+      // Lấy random 1 ID pending mà device chưa fetch
+      const randomIds = await idsCollection.aggregate([
         {
-          status: 'pending',
-          $expr: { 
-            $lt: [
-              { $ifNull: ['$fetchCount', 0] }, 
-              { $ifNull: ['$maxFetchCount', 100] }
-            ] 
-          },
-          'fetchedBy.deviceId': { $ne: deviceId }  // Device này chưa fetch
+          $match: {
+            status: 'pending',
+            $expr: { 
+              $lt: [
+                { $ifNull: ['$fetchCount', 0] }, 
+                { $ifNull: ['$maxFetchCount', 100] }
+              ] 
+            },
+            'fetchedBy.deviceId': { $ne: deviceId }  // Device này chưa fetch
+          }
         },
-        {
-          $set: {
-            assignedTo: deviceId,
-            assignedAt: now,
-            updatedAt: now
+        { $sample: { size: 1 } }  // Lấy random 1 ID
+      ]).toArray();
+
+      if (randomIds.length > 0) {
+        // Dùng findOneAndUpdate với _id cụ thể để đảm bảo atomic
+        const newId = await idsCollection.findOneAndUpdate(
+          {
+            _id: randomIds[0]._id,
+            status: 'pending',
+            'fetchedBy.deviceId': { $ne: deviceId }  // Double check
           },
-          $push: {
-            fetchedBy: {
-              deviceId: deviceId,
-              status: 'assigned',
-              fetchedAt: now
-            }
-          } as any,
-          $inc: { fetchCount: 1 }
-        },
-        {
-          returnDocument: 'after',
-          sort: { createdAt: 1 }  // FIFO - ID cũ nhất trước
-        }
-      );
-
-      if (newId) {
-        resultId = newId;
-        isReturningPendingId = false;
-        console.log(`[FETCH] Device ${deviceId} - New ID: ${resultId.tiktokId || resultId.id}`);
-
-        // Tăng fetchCount cho device
-        await devicesCollection.updateOne(
-          { deviceId },
-          { $inc: { fetchCount: 1 } }
+          {
+            $set: {
+              assignedTo: deviceId,
+              assignedAt: now,
+              updatedAt: now
+            },
+            $push: {
+              fetchedBy: {
+                deviceId: deviceId,
+                status: 'assigned',
+                fetchedAt: now
+              }
+            } as any,
+            $inc: { fetchCount: 1 }
+          },
+          {
+            returnDocument: 'after'
+          }
         );
+
+        if (newId) {
+          resultId = newId;
+          isReturningPendingId = false;
+          console.log(`[FETCH] Device ${deviceId} - Random ID: ${resultId.tiktokId || resultId.id}`);
+
+          // Tăng fetchCount cho device
+          await devicesCollection.updateOne(
+            { deviceId },
+            { $inc: { fetchCount: 1 } }
+          );
+        }
       }
     }
 
