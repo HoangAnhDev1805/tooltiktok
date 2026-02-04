@@ -120,6 +120,7 @@ export default function DashboardPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [idsLoading, setIdsLoading] = useState(false);
   const [idsMessage, setIdsMessage] = useState({ type: '', text: '' });
+  const [uniqueDeviceIds, setUniqueDeviceIds] = useState<string[]>([]);
 
   // Devices Pagination State
   const [devicesPage, setDevicesPage] = useState(1);
@@ -239,6 +240,9 @@ export default function DashboardPage() {
         setIds(data.data.ids);
         setIdsCounts(data.data.counts);
         setIdsTotalPages(data.data.pagination.totalPages);
+        if (data.data.uniqueDeviceIds) {
+          setUniqueDeviceIds(data.data.uniqueDeviceIds);
+        }
       }
     } catch (error) {
       console.error('Lỗi tải danh sách IDs:', error);
@@ -948,9 +952,17 @@ export default function DashboardPage() {
                       className="px-3 py-2 border rounded-lg text-sm bg-white text-gray-700"
                     >
                       <option value="">Tất cả thiết bị</option>
+                      {/* Hiển thị devices đã đăng ký */}
                       {devices.map(device => (
                         <option key={device.deviceId} value={device.deviceId}>{device.deviceName}</option>
                       ))}
+                      {/* Hiển thị deviceIds từ fetchedBy mà chưa có trong devices */}
+                      {uniqueDeviceIds
+                        .filter(id => !devices.find(d => d.deviceId === id))
+                        .map(deviceId => (
+                          <option key={deviceId} value={deviceId}>{deviceId.slice(0, 12)}... (chưa đăng ký)</option>
+                        ))
+                      }
                     </select>
                   </div>
                   <div className="flex items-center gap-2">

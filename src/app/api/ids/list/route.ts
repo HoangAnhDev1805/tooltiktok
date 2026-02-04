@@ -30,7 +30,11 @@ export async function GET(request: NextRequest) {
       query.batchId = batchId;
     }
     if (deviceFilter) {
-      query.assignedTo = deviceFilter;
+      // Tìm theo cả assignedTo và fetchedBy.deviceId
+      query.$or = [
+        { assignedTo: deviceFilter },
+        { 'fetchedBy.deviceId': deviceFilter }
+      ];
     }
 
     // Build sort options
@@ -74,6 +78,13 @@ export async function GET(request: NextRequest) {
       counts.total += item.count;
     });
 
+    // Lấy unique deviceIds từ fetchedBy để hiển thị trong bộ lọc
+    const uniqueDeviceIds = await idsCollection.aggregate([
+      { $unwind: { path: '$fetchedBy', preserveNullAndEmptyArrays: false } },
+      { $group: { _id: '$fetchedBy.deviceId' } },
+      { $project: { deviceId: '$_id', _id: 0 } }
+    ]).toArray();
+
     return NextResponse.json({
       success: true,
       data: {
@@ -98,7 +109,8 @@ export async function GET(request: NextRequest) {
           total,
           totalPages: Math.ceil(total / limit)
         },
-        counts
+        counts,
+        uniqueDeviceIds: uniqueDeviceIds.map(d => d.deviceId).filter(Boolean)
       }
     });
 
