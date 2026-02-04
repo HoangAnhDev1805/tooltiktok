@@ -1,3 +1,6 @@
+// FIX: Race condition khi nhiều device fetch cùng lúc
+// Dùng findOneAndUpdate() atomic thay vì find() + updateOne() riêng
+
 import { NextRequest, NextResponse } from 'next/server';
 import { getDatabase } from '@/lib/mongodb';
 import { verifyDeviceToken } from '@/lib/jwt';
@@ -17,7 +20,7 @@ export async function POST(request: NextRequest) {
 
     const token = authHeader.substring(7);
     const deviceData = verifyDeviceToken(token);
-    
+
     if (!deviceData) {
       return NextResponse.json(
         { success: false, error: 'Token không hợp lệ', code: 'UNAUTHORIZED' },
@@ -26,7 +29,7 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    
+
     // CHẶN TOOL CŨ HOÀN TOÀN - Yêu cầu API version 2
     const apiVersion = request.headers.get('x-api-version') || body.apiVersion;
     if (apiVersion !== '2') {
@@ -44,7 +47,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     // Bắt buộc phải có deviceId trong body
     if (!body.deviceId) {
       return NextResponse.json(
@@ -56,7 +59,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     const deviceId = body.deviceId;
     const limit = body.limit || 1;
 
@@ -64,7 +67,7 @@ export async function POST(request: NextRequest) {
     const idsCollection = db.collection('tiktok_ids');
     const devicesCollection = db.collection('devices');
 
-    // Update device last seen (KHÔNG tăng fetchCount ở đây, chỉ tăng khi thực sự fetch ID mới)
+    // Update device last seen
     await devicesCollection.updateOne(
       { deviceId },
       { 
@@ -77,87 +80,105 @@ export async function POST(request: NextRequest) {
     );
 
     const now = new Date();
-    let availableIds: any[] = [];
+    let resultId: any = null;
     let isReturningPendingId = false;
 
-    // BƯỚC 1: Kiểm tra xem device có ID nào đang "assigned" hoặc "failed" chưa hoàn thành không
-    // Nếu có → trả lại ID đó thay vì ID mới
-    const pendingIdForDevice = await idsCollection.findOne({
-      status: 'pending',
-      'fetchedBy': {
-        $elemMatch: {
-          deviceId: deviceId,
-          status: { $in: ['assigned', 'failed'] }
+    // ============================================================
+    // BƯỚC 1: Kiểm tra device có ID nào đang "assigned" hoặc "failed" không
+    // Nếu có → trả lại ID đó (ATOMIC - dùng findOneAndUpdate)
+    // ============================================================
+    const pendingIdForDevice = await idsCollection.findOneAndUpdate(
+      {
+        status: 'pending',
+        'fetchedBy': {
+          $elemMatch: {
+            deviceId: deviceId,
+            status: { $in: ['assigned', 'failed'] }
+          }
         }
+      },
+      {
+        $set: {
+          'fetchedBy.$[elem].status': 'assigned',
+          'fetchedBy.$[elem].fetchedAt': now,
+          assignedTo: deviceId,
+          assignedAt: now,
+          updatedAt: now
+        },
+        $unset: {
+          'fetchedBy.$[elem].failedAt': '',
+          'fetchedBy.$[elem].error': ''
+        }
+      },
+      {
+        arrayFilters: [{ 'elem.deviceId': deviceId, 'elem.status': { $in: ['assigned', 'failed'] } }],
+        returnDocument: 'after',
+        sort: { createdAt: 1 }
       }
-    }, { sort: { createdAt: 1 } });
+    );
 
     if (pendingIdForDevice) {
-      // Tìm thấy ID mà device đang xử lý dở hoặc bị lỗi → trả lại ID này
-      const fetchedBy = pendingIdForDevice.fetchedBy || [];
-      const deviceEntryIndex = fetchedBy.findIndex((f: any) => 
-        typeof f === 'object' && f.deviceId === deviceId && (f.status === 'assigned' || f.status === 'failed')
+      resultId = pendingIdForDevice;
+      isReturningPendingId = true;
+      console.log(`[FETCH] Device ${deviceId} - Retry ID: ${resultId.tiktokId || resultId.id}`);
+    }
+
+    // ============================================================
+    // BƯỚC 2: Nếu không có ID retry → tìm ID MỚI (ATOMIC)
+    // Dùng findOneAndUpdate để đảm bảo chỉ 1 device lấy được ID
+    // ============================================================
+    if (!resultId) {
+      // Tìm ID pending mà:
+      // 1. Device này chưa fetch (không có trong fetchedBy)
+      // 2. Còn quota (fetchCount < maxFetchCount)
+      const newId = await idsCollection.findOneAndUpdate(
+        {
+          status: 'pending',
+          $expr: { 
+            $lt: [
+              { $ifNull: ['$fetchCount', 0] }, 
+              { $ifNull: ['$maxFetchCount', 100] }
+            ] 
+          },
+          'fetchedBy.deviceId': { $ne: deviceId }  // Device này chưa fetch
+        },
+        {
+          $set: {
+            assignedTo: deviceId,
+            assignedAt: now,
+            updatedAt: now
+          },
+          $push: {
+            fetchedBy: {
+              deviceId: deviceId,
+              status: 'assigned',
+              fetchedAt: now
+            }
+          } as any,
+          $inc: { fetchCount: 1 }
+        },
+        {
+          returnDocument: 'after',
+          sort: { createdAt: 1 }  // FIFO - ID cũ nhất trước
+        }
       );
 
-      if (deviceEntryIndex >= 0) {
-        // Nếu status là failed → reset về assigned
-        if (fetchedBy[deviceEntryIndex].status === 'failed') {
-          fetchedBy[deviceEntryIndex].status = 'assigned';
-          fetchedBy[deviceEntryIndex].fetchedAt = now;
-          delete fetchedBy[deviceEntryIndex].failedAt;
-          delete fetchedBy[deviceEntryIndex].error;
+      if (newId) {
+        resultId = newId;
+        isReturningPendingId = false;
+        console.log(`[FETCH] Device ${deviceId} - New ID: ${resultId.tiktokId || resultId.id}`);
 
-          await idsCollection.updateOne(
-            { _id: pendingIdForDevice._id },
-            { 
-              $set: { 
-                fetchedBy: fetchedBy,
-                assignedTo: deviceId,
-                assignedAt: now,
-                updatedAt: now
-              }
-            }
-          );
-        }
-
-        availableIds = [pendingIdForDevice];
-        isReturningPendingId = true;
+        // Tăng fetchCount cho device
+        await devicesCollection.updateOne(
+          { deviceId },
+          { $inc: { fetchCount: 1 } }
+        );
       }
     }
 
-    // BƯỚC 2: Nếu không có ID đang xử lý dở → tìm ID mới
-    if (availableIds.length === 0) {
-      // Lấy tất cả IDs pending theo thứ tự FIFO
-      const allPendingIds = await idsCollection.find({ status: 'pending' })
-        .sort({ createdAt: 1 })
-        .toArray();
-      
-      // Tìm ID đầu tiên mà device này chưa fetch VÀ còn quota
-      for (const id of allPendingIds) {
-        const fetchCount = id.fetchCount || 0;
-        const maxFetchCount = id.maxFetchCount || 100;
-        
-        // Kiểm tra còn quota không
-        if (fetchCount >= maxFetchCount) continue;
-        
-        // Kiểm tra device đã fetch ID này chưa
-        const fetchedBy = id.fetchedBy || [];
-        const deviceAlreadyFetched = fetchedBy.some((f: any) => {
-          if (typeof f === 'object' && f.deviceId) {
-            return f.deviceId === deviceId;
-          }
-          return f === deviceId;
-        });
-        
-        // Nếu device chưa fetch ID này → đây là ID cần trả về
-        if (!deviceAlreadyFetched) {
-          availableIds = [id];
-          break;
-        }
-      }
-    }
-
-    // Get stats - chỉ có pending và completed
+    // ============================================================
+    // Get stats
+    // ============================================================
     const statsAgg = await idsCollection.aggregate([
       {
         $addFields: {
@@ -189,62 +210,37 @@ export async function POST(request: NextRequest) {
       available: s.totalFetchSlots - s.usedFetchSlots
     };
 
-    if (availableIds.length === 0) {
+    // ============================================================
+    // Không có ID khả dụng
+    // ============================================================
+    if (!resultId) {
+      console.log(`[FETCH] Device ${deviceId} - No IDs available`);
       return NextResponse.json({
         success: true,
         data: {
           ids: [],
           stats,
-          message: isReturningPendingId 
-            ? 'Không có ID nào đang chờ xử lý' 
-            : 'Không có ID nào khả dụng cho thiết bị này'
+          message: 'Không có ID nào khả dụng cho thiết bị này'
         }
       });
     }
 
-    // Nếu đây là ID mới (không phải trả lại ID cũ) → cập nhật fetchedBy và tăng counter
-    if (!isReturningPendingId) {
-      for (const id of availableIds) {
-        const fetchEntry = {
-          deviceId: deviceId,
-          status: 'assigned',
-          fetchedAt: now
-        };
-        
-        await idsCollection.updateOne(
-          { _id: id._id },
-          {
-            $set: {
-              assignedTo: deviceId,
-              assignedAt: now,
-              updatedAt: now
-            },
-            $push: { fetchedBy: fetchEntry } as any,
-            $inc: { fetchCount: 1 }
-          }
-        );
-
-        // Tăng fetchCount cho device khi fetch ID mới
-        await devicesCollection.updateOne(
-          { deviceId },
-          { $inc: { fetchCount: 1 } }
-        );
-      }
-    }
-
+    // ============================================================
+    // Trả về ID
+    // ============================================================
     return NextResponse.json({
       success: true,
       data: {
-        ids: availableIds.map((id: any) => ({
-          _id: id._id.toString(),
-          id: id.id || id.tiktokId || '',
-          tiktokId: id.id || id.tiktokId || '',
+        ids: [{
+          _id: resultId._id.toString(),
+          id: resultId.id || resultId.tiktokId || '',
+          tiktokId: resultId.id || resultId.tiktokId || '',
           status: 'pending',
           assignedTo: deviceId,
-          fetchCount: isReturningPendingId ? (id.fetchCount || 0) : (id.fetchCount || 0) + 1,
-          maxFetchCount: id.maxFetchCount || 100,
-          isRetry: isReturningPendingId // Thông báo cho client biết đây là ID retry
-        })),
+          fetchCount: resultId.fetchCount || 1,
+          maxFetchCount: resultId.maxFetchCount || 100,
+          isRetry: isReturningPendingId
+        }],
         stats
       }
     });
