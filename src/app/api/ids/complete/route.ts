@@ -84,6 +84,15 @@ export async function POST(request: NextRequest) {
           completedAt: new Date()
         };
       }
+    } else {
+      // THÊM MỚI device vào fetchedBy nếu chưa có (fix lỗi data)
+      fetchedBy.push({
+        deviceId: deviceId,
+        status: 'completed',
+        fetchedAt: new Date(),
+        completedAt: new Date()
+      });
+      console.log(`[COMPLETE] Device ${deviceId} không có trong fetchedBy, đã thêm mới`);
     }
 
     // Đếm số lượng completed trong fetchedBy

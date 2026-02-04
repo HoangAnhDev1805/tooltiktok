@@ -86,6 +86,16 @@ export async function POST(request: NextRequest) {
           error: errorMsg || 'Unknown error'
         };
       }
+    } else {
+      // THÊM MỚI device vào fetchedBy nếu chưa có (fix lỗi data)
+      fetchedBy.push({
+        deviceId: deviceId,
+        status: 'failed',
+        fetchedAt: new Date(),
+        failedAt: new Date(),
+        error: errorMsg || 'Unknown error'
+      });
+      console.log(`[FAILED] Device ${deviceId} không có trong fetchedBy, đã thêm mới`);
     }
 
     // Đếm số lượng theo status
